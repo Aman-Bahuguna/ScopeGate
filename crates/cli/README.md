@@ -59,8 +59,11 @@ export SCOPEGATE_TOKEN='<paste-admin-token-from-terminal-1>'
 CTL=target/debug/scopegatectl
 cargo build -p scopegate-ctl
 
-# 1. Generate a local Ed25519 root key and config (writes .scopegate/root.key mode 0600)
-"$CTL" init
+# 1. Generate a local Ed25519 root key and config in fresh paths (key mode 0600)
+DEMO_DIR="$(mktemp -d)"
+CONFIG="$DEMO_DIR/scopegate.toml"
+KEY="$DEMO_DIR/root.key"
+"$CTL" init --config "$CONFIG" --key "$KEY"
 
 # Confirm the gateway is healthy and ready on the admin plane
 "$CTL" status
@@ -70,18 +73,20 @@ PARENT=$("$CTL" token issue \
   --agent demo-agent \
   --scope tools/call:demo.echo \
   --ttl-secs 3600 \
-  --max-calls 5)
+  --max-calls 5 \
+  --key "$KEY")
 
 # 3. Attenuate to a narrower child token (shorter TTL and lower call budget)
 CHILD=$("$CTL" token attenuate \
   --parent "$PARENT" \
   --scope tools/call:demo.echo \
   --ttl-secs 600 \
-  --max-calls 2)
+  --max-calls 2 \
+  --key "$KEY")
 
 # 4. Inspect the child token offline and grab its revocation_id
-"$CTL" token inspect --token "$CHILD"
-REV_ID=$("$CTL" token inspect --token "$CHILD" | awk '/^revocation_id: / { print $2 }')
+"$CTL" token inspect --token "$CHILD" --key "$KEY"
+REV_ID=$("$CTL" token inspect --token "$CHILD" --key "$KEY" | awk '/^revocation_id: / { print $2 }')
 
 # 5. Revoke the child token via the gateway admin API
 "$CTL" token revoke --token-id "$REV_ID"
@@ -91,12 +96,14 @@ REV_ID=$("$CTL" token inspect --token "$CHILD" | awk '/^revocation_id: / { print
 "$CTL" audit verify
 ```
 
-Expected output (IDs, timestamps, and metrics byte count will vary):
+Expected output (assumes a fresh demo database; paths, IDs, timestamps, metrics
+byte count, and — if `.scopegate/scopegate.db` is reused — audit event counts
+and sequence numbers will vary):
 
 ```text
 # init
-init: wrote scopegate.toml
-init: wrote .scopegate/root.key (mode 0600)
+init: wrote <DEMO_DIR>/scopegate.toml
+init: wrote <DEMO_DIR>/root.key (mode 0600)
 ADMIN_TOKEN=dff9a027131a6f8710b0b8e70f6f1ef9ca89f2188c3f540e7dcad42c28f6d816  (store it now — shown once)
 
 # status
