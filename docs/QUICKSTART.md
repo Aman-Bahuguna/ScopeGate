@@ -100,7 +100,7 @@ Expect: HTTP 403 with a fail-closed JSON-RPC denial, an audit entry recording `t
 
 - **Symptom:** Calling `/v1/*` or `/metrics` on `http://127.0.0.1:8081` returns HTTP `503` with `{"error":"admin token not configured (fail-closed)","fail_closed":true}`.
 - **Cause:** No admin credential (`SCOPEGATE_ADMIN_TOKEN`, `admin_token_sha256`, or `[[gateway.admin_credentials]]`) was configured before starting the gateway.
-- **Fix:** Export `SCOPEGATE_ADMIN_TOKEN` before launching the gateway, and reuse it as `SCOPEGATE_TOKEN` in Terminal 2:
+- **Fix:** Stop the existing gateway first (e.g., `Ctrl+C` in Terminal 1 — relaunching while the old ports are still occupied leaves the old token-less gateway serving), then export `SCOPEGATE_ADMIN_TOKEN` before restarting and reuse it as `SCOPEGATE_TOKEN` in Terminal 2:
 
 ```bash
 export SCOPEGATE_ADMIN_TOKEN="$(openssl rand -hex 32)"
@@ -123,21 +123,23 @@ curl -s -H "Authorization: Bearer $SCOPEGATE_TOKEN" http://127.0.0.1:8081/metric
 ### Gateway refuses to bind to a non-loopback address without an admin token
 
 - **Symptom:** The gateway exits on startup with: `refusing to bind admin HTTP API to non-loopback address <addr> without SCOPEGATE_ADMIN_TOKEN (fail-closed)`.
-- **Cause:** `GATEWAY_ADMIN_ADDR` (or `admin_listen_addr` in TOML) is set to a non-loopback address (for example `0.0.0.0:8081`) while no admin token (`SCOPEGATE_ADMIN_TOKEN` / `admin_token_sha256`) is set. The startup guard fails closed to avoid exposing `/v1/*` unauthenticated.
-- **Fix:** Bind the admin listener to loopback (default `127.0.0.1:8081`), or set `SCOPEGATE_ADMIN_TOKEN` before starting the gateway:
+- **Cause:** `GATEWAY_ADMIN_ADDR` (or `admin_listen_addr` in TOML) is set to a non-loopback address (for example `0.0.0.0:8081`) while `admin_token_sha256` is unset. The startup guard (`crates/gateway/src/main.rs:313`) checks only `state.config.admin_token_sha256.is_some()` and fails closed to avoid exposing `/v1/*` unauthenticated — so `[[gateway.admin_credentials]]` alone does not satisfy the non-loopback guard.
+- **Fix:** Keep the admin listener on loopback (default `127.0.0.1:8081`, which also preserves labeled `[[gateway.admin_credentials]]`), or set `SCOPEGATE_ADMIN_TOKEN` before starting the gateway. Note that setting `SCOPEGATE_ADMIN_TOKEN` clears any configured `[[gateway.admin_credentials]]` (`crates/gateway/src/config.rs:634-635`).
+
+> **Plain-HTTP caveat:** The gateway serves plain HTTP (no native TLS), so binding non-loopback exposes the admin bearer token on the wire. Only use Option B on a trusted network or behind a TLS-terminating reverse proxy — see [`RELEASE.md`](RELEASE.md) and [`ADR-014`](adr/ADR-014-tls-termination.md).
 
 ```bash
-# Option A: keep the admin listener on loopback
+# Option A: keep the admin listener on loopback (preserves labeled [[gateway.admin_credentials]])
 GATEWAY_ADMIN_ADDR=127.0.0.1:8081 ./scripts/run_sqlite_demo.sh
 
-# Option B: set an admin token when binding non-loopback
+# Option B: set an admin token when binding non-loopback (clears [[gateway.admin_credentials]]; trusted network or TLS proxy only)
 export SCOPEGATE_ADMIN_TOKEN="$(openssl rand -hex 32)"
 GATEWAY_ADMIN_ADDR=0.0.0.0:8081 ./scripts/run_sqlite_demo.sh
 ```
 
 ### Port already in use (`8080` or `8081`)
 
-- **Symptom:** The gateway logs startup (`starting gateway HTTP server`) and immediately exits with code `0` and no bind error (the current `serve_split` wrapper in `crates/gateway/src/server.rs` discards the inner `TcpListener::bind` `Address already in use` error), or fails on startup if a single listener cannot bind.
+- **Symptom:** The current `serve_split` wrapper (`crates/gateway/src/server.rs:333-341`) discards the inner `TcpListener::bind` error and waits on the other listener. If only **one** port (`8080` or `8081`) is already in use, the process stays up serving the other listener with no bind error logged; if **both** ports are occupied, it logs startup (`starting gateway HTTP server`) and immediately exits with code `0` and no bind error.
 - **Cause:** Another process — often a previous gateway run — is still listening on `8080` or `8081`.
 - **Fix:** Identify and stop the existing listener, or override the ports with `GATEWAY_ADDR` and `GATEWAY_ADMIN_ADDR` (or `listen_addr` / `admin_listen_addr` in TOML). When changing the admin port, pass `--url` or set `SCOPEGATE_URL` for `scopegatectl`:
 
@@ -146,12 +148,13 @@ GATEWAY_ADMIN_ADDR=0.0.0.0:8081 ./scripts/run_sqlite_demo.sh
 ss -ltnp | grep -E ':(8080|8081)\b'
 # or: lsof -i :8080 -i :8081
 
-# Or run on alternate ports
+# Or run on alternate ports (reuse your existing token, or copy this one to Terminal 2)
 export SCOPEGATE_ADMIN_TOKEN="$(openssl rand -hex 32)"
 export SCOPEGATE_TOKEN="$SCOPEGATE_ADMIN_TOKEN"
 GATEWAY_ADDR=127.0.0.1:18080 GATEWAY_ADMIN_ADDR=127.0.0.1:18081 ./scripts/run_sqlite_demo.sh
 
-# Terminal 2: point scopegatectl at the alternate admin port
+# Terminal 2: paste/reuse the same token and point scopegatectl at the alternate admin port
+export SCOPEGATE_TOKEN='<paste-admin-token-from-terminal-1>'
 SCOPEGATE_URL=http://127.0.0.1:18081 ./target/release/scopegatectl status
 ```
 
